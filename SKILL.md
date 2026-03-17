@@ -6,8 +6,106 @@ user-invocable: true
 
 # DolphinDB 回测策略编写规范
 
+## 🔄 分步工作流（必须遵循）
+
+写回测代码不要一步到位。按以下 5 步渐进完成，每一步确认无误后再进入下一步。
+
+### Step 1：确认三个参数
+
+在写任何代码之前，先在思考中明确回答：
+- **品种**：股票 / 期货 / 期权 / 数字货币 / 债券CFETS / 债券XSHG / 融资融券 / 多资产？→ 确定 `strategyGroup`
+- **数据频率**：分钟K线 / 日K线 / 快照 / 逐笔？→ 确定 `dataType` 和写哪个回调（onBar / onSnapshot / onTick）
+- **是否需要 basicInfo**：股票不需要，其他都需要 → 确定 `createBacktester` 第5个参数
+
+如果用户没有明确说明品种或频率，**必须先问用户**，不要猜测。
+
+### Step 2：确认数据源
+
+- **默认**：使用标准测试表 `dfs://tushare_daily_db` 的 `stock_daily`
+  - ⚠️ 该表的列名和回测引擎要求不同，**必须做列映射**：
+    - `code` → `symbol`，`trade_date`(DATE) → `tradeTime`(TIMESTAMP 用 `concatDateTime`)，`vol`(DOUBLE) → `volume`(LONG 用 `long()`)
+  - 正确写法见"第六步：完整代码骨架"中的第 7 步
+- **用户指定了特定库/表**：先调用 `describe_table` 确认表的列名和类型，然后做列映射使其符合回测引擎要求
+- **期货/期权等非股票品种**：确认数据表中是否有 `symbolSource` 等必需列
+- **分钟K线数据量极大**：必须通过 `code in [...]` 限制股票数量（测试≤10只，正式≤50只），日期范围不超过 1 个月。禁止不加 code 过滤地加载全市场分钟数据！
+- **跨频率策略（日线选股+分钟入场）**：日线选股必须在回测外用普通 SQL 预计算，结果存入 dict 传给 context。不要在分钟 onBar 回调里查日线表。参见"积木6：跨频率策略"模板。
+
+在思考中记下你将使用的数据加载 SQL（包含列重命名和类型转换）。
+
+### Step 2.5：搜索技能库（推荐）
+
+在确认品种和数据频率后，调用 `search_skill_library` 搜索是否有可复用的代码积木：
+- 传入策略描述（如"期货均线金叉"）和品种过滤条件
+- 如果找到匹配的 skill，优先基于 skill 代码修改，而非从零开始写
+- 如果 system prompt 中已有"相关回测策略参考"（L1 完整策略），优先参考该策略，可以跳过此步
+
+### Step 3：写回调函数
+
+只写回调函数部分（onBar / onSnapshot 等），不写完整代码。重点：
+- 从下方"参数速查表"确认 `submitOrder` 的参数个数（股票6 / 期货期权9 / 债券11 / 数字货币多资产12）
+- 把策略逻辑填入模板的"填空区"
+- 如果需要技术指标（均线等），同时写 `initialize` 函数
+
+### Step 4：写配置
+
+根据 Step 1 确认的参数，填写：
+- `userConfig` 字典（startDate, endDate, strategyGroup, cash, commission, tax, dataType, ...）
+- `basicInfo` 表（如果 Step 1 确认需要）
+- `callbacks` 字典（注意：键名必须是 `"finalize"` 不是 `"finalized"`）
+
+特别注意：
+- 数字货币和多资产的 `cash` 必须用 dict，不是标量
+- 融资融券需要额外配置 `lineOfCredit`、`maintenanceMargin` 等
+
+### Step 5：组装、自检、执行
+
+将 Step 3 和 Step 4 的代码组装成完整脚本。**执行前在思考中做自检**：
+
+- [ ] `Backtest::createBacktester` 而不是 `createBacktestEngine`？
+- [ ] `callbacks["finalize"]` 而不是 `callbacks["finalized"]`？
+- [ ] submitOrder 参数个数正确？（对照 Step 1 的品种）
+- [ ] 需要 basicInfo 的品种传了 basicInfo？
+- [ ] 多资产的 `appendQuotationMsg` 用了 dict 包装？
+- [ ] `loadPlugin` 后面有 `;go`？
+- [ ] 回调签名有 `mutable` 关键字？
+
+自检通过后，用 `run_dolphindb_script` 执行完整代码。
+
+---
+
 ## ⚠️ 强制约束（违反任何一条，代码必然出错）
 
+0. **严禁在 DolphinDB 脚本中探查数据库**：不要在 `run_dolphindb_script` 中写 `getAllDBs()`、`getDFSDatabases()`、`listDatabases()`、`getClusterDFSDatabases()` 等来探查数据库！也不要对这些函数的返回值做 `select * from dbs where ...`（`getAllDBs()` 返回 dict/vector，不是 table，会报 `The FROM clause must be followed by a table`）。要查数据库/表信息，请使用 Agent 工具 `list_databases`、`list_tables_in_DB`、`describe_table`（XML 标签调用），不要在脚本中自行实现。
+0.1 **严禁变量名与 DolphinDB 内置函数同名**：这包括两种情况：
+   - **`@state def` 不可覆盖内置函数**：`ema`、`wma`、`dema`、`mavg`、`mmax`、`mmin` 等都是内置函数，自定义指标函数必须换名（如 `myEMA`、`myMACD`）
+   - **变量赋值不可与内置函数同名**：`hour = hour(tradeTime)` 会导致 `Variable 'hour' isn't initialized yet`！因为 DolphinDB 先解析左边的赋值目标，把 `hour` 标记为局部变量，右边的 `hour()` 就找不到函数了。正确写法：`curHour = hour(tradeTime)`。同理 `minute`、`second`、`date`、`month`、`year`、`time` 等时间函数都不能用作变量名
+0.2 **DolphinDB 不是 Python/通达信，以下语法全部不存在**：
+   - **没有 `.get(key, default)`**：dict 没有此方法。必须先判断再取值：`iif(istock in d.keys(), d[istock], defaultVal)`
+   - **没有 `hasKey` / `contains` / `containskey`**：判断 key 是否存在用 `key in dict.keys()`
+   - **`prev` 只接受 1 个参数**：`prev(x)` 向前移 1 步。要移 N 步用 `move(x, N)`（N 为正整数）
+   - **`dict()` 只接受 2-3 个参数**：`dict(keyVector, valueVector)` 或 `dict(keyType, valueType)`，不能 `dict(k1,v1,k2,v2,...)`
+   - **没有 long 字面量后缀**：`10000L` 不合法，用 `long(10000)`
+   - **`string()` 只接受 0-1 个参数**：`string(x)` 将 x 转字符串，不是 `string(a, b)`
+   - **`datetime()` 只接受 0-1 个参数**：合并日期和时间用 `concatDateTime(date, time)`
+   - **字符串不支持 `*` 重复**：`"=" * 50` 不合法，用 `take("=", 50)` 或直接写字面量
+   - **`->` 不是运算符**，字符串连接用 `+` 而非 `f"..."`
+   - **`weekofYear` 不存在**：用 `weekOfYear(date)`（注意大小写）
+   - **`context` 是 dict 不是 class**：不能用 `context.xxx` 点号访问，必须 `context["xxx"]`
+   - **`HHV` / `LLV` 不存在**：这是通达信函数。DolphinDB 求滑动窗口最高/最低用 `mmax(price, n)` / `mmin(price, n)`
+   - **`mhighest` / `mlowest` 不能自定义覆盖**：它们是内置函数（返回最高/最低值的位置索引），如需滑动窗口最大值用 `mmax`，最小值用 `mmin`
+   - **`count(distinct x)` 会报嵌套聚合错误**：DolphinDB 会把 `distinct(x)` 视为聚合函数嵌套在 `count()` 内。必须拆两步：`t = select distinct code from ... ; select count(*) from t`
+   - 初始化自定义变量必须在 `initialize` 中做
+0.3 **回调内操作 table 的限制**：
+   - 在 onBar/onSnapshot 回调内动态构造 table 然后 `sortBy!` / `isort` 排序容易出错（"Failed to sort the first vector" / "All elements must have equal length"）
+   - **推荐做法**：用 dict 收集数据 → 转 vector → 用 `isort` 对 vector 排序 → 用排序后的索引取值。示例：
+     ```dolphindb
+     // 在 onBar 中对股票按收益率排序选前 N 只
+     symbols = msg.keys()
+     returns = array(DOUBLE, 0)
+     for(s in symbols){ returns.append!(msg[s]["close"] / msg[s]["open"] - 1) }
+     idx = isort(returns, false)   // 降序排序，返回索引
+     topN = symbols[idx[0:min(10, size(idx))]]
+     ```
 1. **必须使用 Backtest 插件**：所有回测代码必须调用 `Backtest::` 命名空间下的函数。严禁自己实现回测循环、撮合逻辑或持仓管理。
 2. **必须使用新 API**：使用 `Backtest::createBacktester`，不得使用已废弃的 `Backtest::createBacktestEngine`。
 3. **回调函数签名固定，一个字母都不能改**：
@@ -25,6 +123,7 @@ user-invocable: true
 4. **submitOrder 参数个数按品种严格确定**：股票/融资融券=6，期货/期权=9，债券=11，数字货币/多资产=12。个数错误引擎直接报错。
 5. **callbacks 字典键名**：必须是 `"finalize"`，不是 `"finalized"`。
 6. **你只做填空**：代码骨架固定，你只需要填写策略信号判断逻辑和 submitOrder 参数。不要改动模板的其他部分。
+7. **禁止手动构造 table() 测试数据**：手动构造极易因类型/列名问题报错（如 `Every table column should have a unique name`）。回测数据必须用 `loadTable("dfs://tushare_daily_db", "stock_daily")` 加载真实数据，不得自造假数据。
 
 ---
 
@@ -371,7 +470,52 @@ engine = Backtest::createBacktester("myEngine", userConfig, callbacks, false)
 // 其他品种（有 basicInfo）：
 // engine = Backtest::createBacktester("myEngine", userConfig, callbacks, false, basicInfo)
 
-// ===== 7. 灌入数据（固定模板）=====
+// ===== 7. 准备回测数据（强制使用标准测试表）=====
+// ⚠️ 禁止手动构造 table() 测试数据 —— 字段类型极易出错，且无意义。
+// ⚠️ 标准测试表的列名和回测引擎要求不同，必须做列映射！
+//
+// 【日K线数据】使用 dfs://tushare_daily_db 的 stock_daily
+// stock_daily 原始列: code, trade_date(DATE), open, high, low, close, vol(DOUBLE), amount
+// 回测引擎要求列: symbol, tradeTime(TIMESTAMP), open, high, low, close, volume(LONG), amount, upLimitPrice, downLimitPrice
+//
+// ⚠️ 回测引擎（包括日K线 dataType=4）强制要求 upLimitPrice 和 downLimitPrice 列！
+// stock_daily 表没有涨跌停价，必须用 high*1.1 / low*0.9 模拟（或设为极大/极小值）。
+//
+// 正确的日K线数据加载方式：
+data = select code as symbol,
+              concatDateTime(trade_date, 09:30:00.000) as tradeTime,
+              open, high, low, close,
+              long(vol) as volume, amount,
+              high * 1.1 as upLimitPrice,
+              low * 0.9 as downLimitPrice
+       from loadTable("dfs://tushare_daily_db", "stock_daily")
+       where trade_date between 2024.01.02 : 2024.12.31
+       order by tradeTime, symbol    // ⚠️ 必须时间优先！引擎要求 dates must be increasive
+// 如需过滤品种（可选）：
+// ... and code in ["000001.SZ","600519.SH"]
+
+// 【分钟K线数据】使用 dfs://tushare_minute_db 的 stock_1min_k
+// stock_1min_k 原始列: code, trade_date(DATE), trade_time(TIME), open, high, low, close, vol(DOUBLE), amount
+// ⚠️ 分钟数据必须用 concatDateTime 合并日期和时间为 TIMESTAMP！不能直接用 trade_time（类型是 TIME 不是 TIMESTAMP）
+//
+// ⚠️ 分钟数据量极大！必须同时限制股票数量和日期范围，否则内存溢出或超时：
+//   - 测试阶段：最多 5-10 只股票 + 1-3 个交易日
+//   - 正式回测：通过 code in [...] 限制股票池，日期范围不超过 1 个月
+//   - 禁止不加 code 过滤地加载全市场分钟数据！
+//
+// 正确的分钟K线数据加载方式：
+// data = select code as symbol,
+//               concatDateTime(trade_date, trade_time) as tradeTime,
+//               open, high, low, close,
+//               long(vol) as volume, amount,
+//               high * 1.1 as upLimitPrice,
+//               low * 0.9 as downLimitPrice
+//        from loadTable("dfs://tushare_minute_db", "stock_1min_k")
+//        where trade_date between 2024.01.02 : 2024.01.31
+//              and code in ["000001.SZ","000002.SZ","600519.SH"]  // ⚠️ 必须过滤股票！
+//        order by tradeTime, symbol
+
+// ===== 8. 灌入数据（固定模板）=====
 Backtest::appendQuotationMsg(engine, data);go
 endFlag = select top 1 * from data order by tradeTime desc
 update endFlag set symbol = "END"     // tick数据(dataType=0/5/6)用: msgType = "END"
@@ -410,6 +554,68 @@ dailyPortfolios = Backtest::getDailyTotalPortfolios(engine)
 - [ ] 期货 direction：1/2/3/4（买开/卖开/卖平/买平），不是股票的1/2？
 - [ ] 数字货币现货不能用 direction=2 或 direction=4？
 - [ ] 回调函数签名里有 `mutable` 关键字？
+- [ ] 代码中没有使用 `.get()`、`hasKey`、`contains`、`10000L` 等 Python/Java 语法？
+- [ ] 没有使用 `HHV`/`LLV`（通达信）？滑动窗口最值用 `mmax`/`mmin`？
+- [ ] `prev()` 只传了 1 个参数？需要 N 步滞后用 `move(x, N)`？
+- [ ] `dict()` 只用了 `dict(keyType, valueType)` 或 `dict(keyVector, valueVector)` 形式？
+- [ ] 分钟数据的 `tradeTime` 列是 TIMESTAMP 类型（用 `concatDateTime` 转换）？
+- [ ] 变量名没有和内置函数同名？（特别是 `hour`/`minute`/`second`/`date`/`month`/`year`/`time`，必须加 `cur` 前缀）
+- [ ] 没有在脚本中用 `getAllDBs()`/`getDFSDatabases()` 探查数据库？（用 Agent 工具代替）
+- [ ] 回调内排序用 vector + `isort` 而非动态构造 table + `sortBy!`？
+- [ ] 需要统计唯一值数量时，拆成两步（`select distinct ... ; select count(*) ...`）而非 `count(distinct x)`？
+- [ ] 分钟数据加载时，通过 `code in [...]` 限制了股票数量？没有不加过滤地加载全市场分钟数据？
+
+---
+
+## 常见技术指标的正确写法
+
+⚠️ 自定义 `@state` 指标函数名**不能和 DolphinDB 内置函数重名**！必须加 `my` 前缀。
+
+```dolphindb
+// ===== RSI =====
+@state
+def myRSI(price, n){
+    delta = price - prev(price)
+    gain = iif(delta > 0, delta, 0.0)
+    loss = iif(delta < 0, -delta, 0.0)
+    avgGain = mavg(gain, n)
+    avgLoss = mavg(loss, n)
+    rs = avgGain / (avgLoss + 0.000001)
+    return 100.0 - (100.0 / (1.0 + rs))
+}
+
+// ===== MACD (DIF, DEA, MACD柱) =====
+@state
+def myDIF(price, fast, slow){ return ema(price, fast) - ema(price, slow) }
+@state
+def myDEA(price, fast, slow, signal){ return ema(myDIF(price, fast, slow), signal) }
+@state
+def myMACD(price, fast, slow, signal){ return (myDIF(price, fast, slow) - myDEA(price, fast, slow, signal)) * 2 }
+
+// ===== 布林带 =====
+@state
+def myBBMid(price, n){ return mavg(price, n) }
+@state
+def myBBUpper(price, n, k){ return mavg(price, n) + k * mstd(price, n) }
+@state
+def myBBLower(price, n, k){ return mavg(price, n) - k * mstd(price, n) }
+
+// ===== 订阅示例 =====
+def initialize(mutable context){
+    d = dict(STRING, ANY)
+    // RSI
+    d["rsi"] = <myRSI(close, 14)>
+    // MACD
+    d["dif"] = <myDIF(close, 12, 26)>
+    d["dea"] = <myDEA(close, 12, 26, 9)>
+    d["macd"] = <myMACD(close, 12, 26, 9)>
+    // 布林带
+    d["bbMid"] = <myBBMid(close, 20)>
+    d["bbUpper"] = <myBBUpper(close, 20, 2.0)>
+    d["bbLower"] = <myBBLower(close, 20, 2.0)>
+    Backtest::subscribeIndicator(context["engine"], "kline", d)
+}
+```
 
 ---
 
@@ -489,7 +695,7 @@ def onBar(mutable context, msg, indicator){
         longPos = iif(pos.rows() > 0, pos["longPosition"][0], 0)
 
         if(longPos > 0){
-            entryPrice = context["entryPrice"].get(istock, close)
+            entryPrice = iif(istock in context["entryPrice"].keys(), context["entryPrice"][istock], close)
             pnlRatio = (close - entryPrice) / entryPrice
             if(pnlRatio <= -context["stopLoss"] || pnlRatio >= context["takeProfit"]){
                 Backtest::submitOrder(engine, (istock, tradeTime, 5, close, longPos, 2), "止盈止损")
@@ -542,7 +748,7 @@ def onBar(mutable context, msg, indicator){
     for(istock in msg.keys()){
         high  = msg[istock]["high"]
         close = msg[istock]["close"]
-        prevHigh = context["prevHigh"].get(istock, 0.0)
+        prevHigh = iif(istock in context["prevHigh"].keys(), context["prevHigh"][istock], 0.0)
 
         pos = Backtest::getPosition(engine, istock)
         longPos = iif(pos.rows() > 0, pos["longPosition"][0], 0)
@@ -554,6 +760,78 @@ def onBar(mutable context, msg, indicator){
     }
 }
 ```
+
+### 积木6：跨频率策略（日线选股 + 分钟入场）
+
+跨频率策略的核心思路：**不在回测回调里查日线数据**，而是在回测前预计算好每日的候选股票池，存入 context 供分钟回调使用。
+
+```dolphindb
+// ===== 第一阶段：用日线数据预计算每日候选股票池 =====
+dailyData = select code, trade_date, close,
+                   close / prev(close) - 1 as returnRate
+            from loadTable("dfs://tushare_daily_db", "stock_daily")
+            where trade_date between 2024.01.02 : 2024.01.31
+            context by code
+
+// 每日选涨幅前 N 的股票
+ranked = select code, trade_date, returnRate,
+                rank(returnRate, false) as rnk  // false=降序
+         from dailyData
+         where ! isNull(returnRate)
+         context by trade_date
+
+topStocks = select code, trade_date from ranked where rnk < 10  // 前10
+
+// 转为 dict[DATE -> STRING[]] 便于 initialize 存入 context
+dates = exec distinct trade_date from topStocks order by trade_date
+stockPool = dict(DATE, ANY)
+for(d in dates){
+    codes = exec code from topStocks where trade_date == d
+    stockPool[d] = codes
+}
+
+// ===== 第二阶段：分钟回测，用预算好的 stockPool =====
+def initialize(mutable context){
+    context["stockPool"] = stockPool   // 从外部传入
+    context["todayPool"] = array(STRING, 0)
+}
+
+def beforeTrading(mutable context){
+    // 每日开盘前更新当日候选池
+    tradeDate = context["tradeDate"]
+    if(tradeDate in context["stockPool"].keys()){
+        context["todayPool"] = context["stockPool"][tradeDate]
+    } else {
+        context["todayPool"] = array(STRING, 0)
+    }
+}
+
+def onBar(mutable context, msg, indicator){
+    engine = context["engine"]
+    tradeTime = context["tradeTime"]
+    todayPool = context["todayPool"]
+
+    for(istock in msg.keys()){
+        if(! (istock in todayPool)){ continue }  // 只交易候选池内的股票
+        close = msg[istock]["close"]
+        pos = Backtest::getPosition(engine, istock)
+        longPos = iif(pos.rows() > 0, pos["longPosition"][0], 0)
+
+        // ===== 【填空：分钟级入场/出场信号】 =====
+        if(longPos == 0){
+            Backtest::submitOrder(engine, (istock, tradeTime, 5, close, 100, 1), "买入")
+        }
+        // ===== 【填空结束】 =====
+    }
+}
+```
+
+**要点：**
+- 日线选股在回测外完成（普通 SQL），结果存入 `stockPool` dict
+- `initialize` 中把 `stockPool` 挂到 context
+- `beforeTrading` 每日更新 `todayPool`
+- `onBar` 中只对 `todayPool` 内的股票做分钟级交易
+- 分钟数据加载必须通过 `code in [...]` 过滤，只加载候选股票池的分钟数据
 
 ---
 
@@ -807,4 +1085,3 @@ Backtest::getAvailableCash(engine, "spot")
 | -1 | 拒单（资金不足/超限价/持仓不足） |
 | -2 | 撤单请求 |
 | -3 | 日终未成交（自动撤销） |
-
